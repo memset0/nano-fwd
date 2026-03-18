@@ -12,6 +12,8 @@
 #include <cstdarg>
 #include <algorithm>
 #include <filesystem>
+#include <thread>
+#include <mutex>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -47,7 +49,12 @@ struct Config {
 
 // --- Globals for signal handling ---
 static volatile sig_atomic_t g_running = 1;
-static pid_t g_ssh_pid = 0;
+
+static constexpr int MAX_FORWARDS = 32;
+static volatile pid_t g_ssh_pids[MAX_FORWARDS] = {};
+static int g_num_forwards = 0;
+
+static std::mutex g_log_mutex;
 
 // --- Utility ---
 
@@ -77,6 +84,7 @@ static FILE* g_logfp = nullptr;
 
 static void log_msg(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void log_msg(const char* fmt, ...) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
     FILE* fp = g_logfp ? g_logfp : stderr;
     fprintf(fp, "[%s] ", timestamp().c_str());
     va_list ap;
@@ -188,8 +196,9 @@ static std::string g_exe_dir;
 static void signal_handler(int sig) {
     if (sig == SIGTERM || sig == SIGINT) {
         g_running = 0;
-        if (g_ssh_pid > 0) {
-            kill(g_ssh_pid, SIGTERM);
+        for (int i = 0; i < g_num_forwards; i++) {
+            pid_t p = g_ssh_pids[i];
+            if (p > 0) kill(p, SIGTERM);
         }
     }
 }
@@ -203,14 +212,12 @@ static void setup_signals() {
     sigaction(SIGTERM, &sa, nullptr);
     sigaction(SIGINT, &sa, nullptr);
 
-    // Ignore SIGCHLD to avoid zombies during waitpid loop
-    // Actually we need waitpid, so don't ignore
     signal(SIGCHLD, SIG_DFL);
 }
 
-// --- SSH process ---
+// --- SSH process (single forward) ---
 
-static pid_t start_ssh(const Config& cfg) {
+static pid_t start_ssh_single(const Config& cfg, const ForwardRule& fwd) {
     std::vector<std::string> args;
     args.push_back("ssh");
     args.push_back("-N");
@@ -219,19 +226,16 @@ static pid_t start_ssh(const Config& cfg) {
     args.push_back("-o"); args.push_back("ExitOnForwardFailure=yes");
     args.push_back("-o"); args.push_back("StrictHostKeyChecking=no");
 
-    for (auto& fwd : cfg.forwards) {
-        std::string spec = fwd.remote_bind + ":" + std::to_string(fwd.remote_port)
-                         + ":127.0.0.1:" + std::to_string(fwd.local_port);
-        args.push_back("-R");
-        args.push_back(spec);
-    }
+    std::string spec = fwd.remote_bind + ":" + std::to_string(fwd.remote_port)
+                     + ":127.0.0.1:" + std::to_string(fwd.local_port);
+    args.push_back("-R");
+    args.push_back(spec);
 
     args.push_back("-p");
     args.push_back(std::to_string(cfg.port));
 
     if (!cfg.identity.empty()) {
         std::string id_path = cfg.identity;
-        // Expand ~ to HOME
         if (!id_path.empty() && id_path[0] == '~') {
             const char* home = getenv("HOME");
             if (home) id_path = std::string(home) + id_path.substr(1);
@@ -244,7 +248,7 @@ static pid_t start_ssh(const Config& cfg) {
 
     pid_t pid = fork();
     if (pid < 0) {
-        log_msg("fork() failed: %s", strerror(errno));
+        log_msg("[%s] fork() failed: %s", fwd.name.c_str(), strerror(errno));
         return -1;
     }
     if (pid == 0) {
@@ -257,57 +261,79 @@ static pid_t start_ssh(const Config& cfg) {
         _exit(127);
     }
 
-    // Log the forward rules
-    for (auto& fwd : cfg.forwards) {
-        log_msg("[%s] forwarding 127.0.0.1:%d -> %s:%d on %s",
-                fwd.name.c_str(), fwd.local_port,
-                fwd.remote_bind.c_str(), fwd.remote_port, cfg.host.c_str());
-    }
-    log_msg("SSH process started (PID: %d)", pid);
+    log_msg("[%s] forwarding 127.0.0.1:%d -> %s:%d on %s (PID: %d)",
+            fwd.name.c_str(), fwd.local_port,
+            fwd.remote_bind.c_str(), fwd.remote_port, cfg.host.c_str(), pid);
     return pid;
+}
+
+// --- Per-forward thread loop ---
+
+static void forward_thread(const Config& cfg, const ForwardRule& fwd, int idx) {
+    int retries = 0;
+    while (g_running) {
+        pid_t pid = start_ssh_single(cfg, fwd);
+        if (pid < 0) {
+            log_msg("[%s] Failed to start SSH, retrying in %d seconds...",
+                    fwd.name.c_str(), cfg.reconnect_interval);
+            for (int i = 0; i < cfg.reconnect_interval && g_running; i++)
+                sleep(1);
+            retries++;
+            if (cfg.max_retries > 0 && retries >= cfg.max_retries) {
+                log_msg("[%s] Max retries (%d) reached, giving up",
+                        fwd.name.c_str(), cfg.max_retries);
+                break;
+            }
+            continue;
+        }
+
+        g_ssh_pids[idx] = pid;
+
+        int status = 0;
+        waitpid(pid, &status, 0);
+        g_ssh_pids[idx] = 0;
+
+        if (!g_running) break;
+
+        if (WIFEXITED(status)) {
+            log_msg("[%s] SSH exited with code %d",
+                    fwd.name.c_str(), WEXITSTATUS(status));
+        } else if (WIFSIGNALED(status)) {
+            log_msg("[%s] SSH killed by signal %d",
+                    fwd.name.c_str(), WTERMSIG(status));
+        }
+
+        retries++;
+        if (cfg.max_retries > 0 && retries >= cfg.max_retries) {
+            log_msg("[%s] Max retries (%d) reached, giving up",
+                    fwd.name.c_str(), cfg.max_retries);
+            break;
+        }
+
+        log_msg("[%s] Reconnecting in %d seconds... (attempt %d%s)",
+                fwd.name.c_str(), cfg.reconnect_interval, retries,
+                cfg.max_retries > 0 ? ("/" + std::to_string(cfg.max_retries)).c_str() : "");
+
+        for (int i = 0; i < cfg.reconnect_interval && g_running; i++)
+            sleep(1);
+    }
+
+    log_msg("[%s] Thread exiting", fwd.name.c_str());
 }
 
 // --- Daemon loop ---
 
 static void daemon_loop(const Config& cfg) {
     setup_signals();
+    g_num_forwards = (int)cfg.forwards.size();
 
-    int retries = 0;
-    while (g_running) {
-        g_ssh_pid = start_ssh(cfg);
-        if (g_ssh_pid < 0) {
-            log_msg("Failed to start SSH, retrying in %d seconds...", cfg.reconnect_interval);
-            sleep(cfg.reconnect_interval);
-            retries++;
-            if (cfg.max_retries > 0 && retries >= cfg.max_retries) {
-                log_msg("Max retries (%d) reached, exiting", cfg.max_retries);
-                break;
-            }
-            continue;
-        }
+    std::vector<std::thread> threads;
+    for (int i = 0; i < g_num_forwards; i++) {
+        threads.emplace_back(forward_thread, std::cref(cfg), std::cref(cfg.forwards[i]), i);
+    }
 
-        int status = 0;
-        waitpid(g_ssh_pid, &status, 0);
-        g_ssh_pid = 0;
-
-        if (!g_running) break;
-
-        if (WIFEXITED(status)) {
-            log_msg("SSH exited with code %d", WEXITSTATUS(status));
-        } else if (WIFSIGNALED(status)) {
-            log_msg("SSH killed by signal %d", WTERMSIG(status));
-        }
-
-        retries++;
-        if (cfg.max_retries > 0 && retries >= cfg.max_retries) {
-            log_msg("Max retries (%d) reached, exiting", cfg.max_retries);
-            break;
-        }
-
-        log_msg("Reconnecting in %d seconds... (attempt %d%s)",
-                cfg.reconnect_interval, retries,
-                cfg.max_retries > 0 ? ("/" + std::to_string(cfg.max_retries)).c_str() : "");
-        sleep(cfg.reconnect_interval);
+    for (auto& t : threads) {
+        t.join();
     }
 
     log_msg("Daemon shutting down");
@@ -324,7 +350,7 @@ static void cmd_start(const Config& cfg) {
         exit(1);
     }
 
-    printf("Starting fwd daemon...\n");
+    printf("Starting fwd daemon (%d independent connections)...\n", (int)cfg.forwards.size());
     for (auto& fwd : cfg.forwards) {
         printf("  [%-8s] 127.0.0.1:%d -> %s:%d\n",
                fwd.name.c_str(), fwd.local_port,
